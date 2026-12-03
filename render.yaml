@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: mercari-rf
+    runtime: docker
+    plan: free
+    healthCheckPath: /healthz
+    envVars:
+      - key: APP_PASSWORD
+        generateValue: true   # пароль на сайт; посмотрите его в панели Render (Environment)
+      - key: FORCE_MODE
+        value: live           # на сервере всегда реальные данные; уберите строку, чтобы режим выбирался в настройках
+      - key: ALLOW_REGISTRATION
+        value: "1"            # после создания своего аккаунта поставьте 0, чтобы закрыть регистрацию
+    # Постоянный диск (аккаунты и избранное переживут перезапуск) доступен только на платных тарифах:
+    # plan: starter
+    # disk:
+    #   name: data
+    #   mountPath: /data
+    #   sizeGB: 1
