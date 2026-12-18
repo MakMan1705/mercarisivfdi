@@ -4,6 +4,7 @@ google / mymemory / deepl / libretranslate - машинный перевод (н
 Длинные тексты режутся на части по строкам. При ошибке онлайн-провайдера текст переводится словарём,
 а текст ошибки возвращается наверх, чтобы показать его пользователю.
 """
+import html
 import json
 import os
 import re
@@ -65,26 +66,52 @@ PROVIDERS = {"google": _google, "mymemory": _mymemory, "deepl": _deepl, "libretr
 
 
 def chunks(text, limit):
-    """Режет текст на части не длиннее limit, по границам строк (длинные строки режутся жёстко)."""
-    parts, cur = [], ""
-    for line in text.split("\n"):
-        while len(line) > limit:
-            if cur:
-                parts.append(cur)
-                cur = ""
-            parts.append(line[:limit])
-            line = line[limit:]
-        if cur and len(cur) + len(line) + 1 > limit:
-            parts.append(cur)
-            cur = ""
-        cur = cur + "\n" + line if cur else line
-    if cur or not parts:
-        parts.append(cur)
-    return parts
+    """Делит описание на фрагменты по абзацам и границам предложений, не разрывая контекст."""
+    text = (text or "").replace("\r\n", "\n").replace("\r", "\n")
+    parts, current = [], ""
+
+    def flush():
+        nonlocal current
+        if current:
+            parts.append(current)
+            current = ""
+
+    for paragraph in text.split("\n"):
+        paragraph = paragraph.strip()
+        if not paragraph:
+            if current and not current.endswith("\n"):
+                current += "\n"
+            continue
+        # Японские описания часто идут одной длинной строкой. Делим их по пунктуации,
+        # а очень длинные предложения — по пробелам/символам как последний вариант.
+        sentences = re.split(r"(?<=[。！？!?；;])", paragraph)
+        for sentence in sentences:
+            sentence = sentence.strip()
+            if not sentence:
+                continue
+            while len(sentence) > limit:
+                cut = max(sentence.rfind(" ", 0, limit + 1), sentence.rfind("、", 0, limit + 1),
+                          sentence.rfind("，", 0, limit + 1))
+                if cut < limit // 2:
+                    cut = limit
+                piece, sentence = sentence[:cut].strip(), sentence[cut:].strip()
+                if piece:
+                    if current and len(current) + len(piece) + 1 > limit:
+                        flush()
+                    current = (current + " " + piece).strip()
+                    flush()
+            if current and len(current) + len(sentence) + 1 > limit:
+                flush()
+            current = (current + " " + sentence).strip()
+        flush()
+    flush()
+    return parts or [""]
 
 
 def _translate_online(text, provider, target, cfg):
     out = []
+    # Декодируем HTML-сущности до перевода; иначе в выдаче остаются &amp; и &#...;.
+    text = html.unescape(text or "")
     for part in chunks(text, LIMITS[provider]):
         if not JP_RE.search(part):
             out.append(part)
@@ -108,8 +135,10 @@ def translate_many(texts, cfg):
         return list(texts), None
     errors = []
 
+    error_lock = __import__("threading").Lock()
+
     def one(text):
-        text = (text or "")[:6000]
+        text = html.unescape((text or "")[:12000]).strip()
         if not JP_RE.search(text):
             return text
         if provider == "glossary":
@@ -117,7 +146,9 @@ def translate_many(texts, cfg):
         try:
             return _translate_online(text, provider, target, cfg)
         except Exception as e:
-            errors.append(f"{provider}: {e}")
+            with error_lock:
+                if not errors:
+                    errors.append(f"{provider}: {e}")
             return glossary.translate(text, to_ru)
 
     if provider == "glossary":

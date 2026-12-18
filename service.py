@@ -3,6 +3,7 @@ import os
 import re
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import base64
 import functools
@@ -24,6 +25,9 @@ from cache import TTLCache
 _cache = TTLCache(800)
 _clients = {}
 _clients_lock = threading.Lock()
+_sold_pool_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="mercari-sold")
+_sold_pool_pending = set()
+_sold_pool_lock = threading.Lock()
 ID_RE = re.compile(r"m\d{9,14}|mdemo\d+")
 SORTS = ("relevance", "new", "oldest", "cheap", "expensive", "popular")
 
@@ -67,16 +71,32 @@ def clean_filters(f):
     }
 
 
-def sold_pool(client, mode, query):
-    """Проданные лоты по запросу (для расчёта рыночной цены), кэш на 6 часов."""
+def _load_sold_pool(client, key, query):
+    try:
+        items, _ = client.search(query, status="sold", sort="new", page_size=60)
+        _cache.set(key, analysis.prepare_pool(items), 6 * 3600)
+    except mercari.MercariError:
+        # Не кэшируем временные сетевые ошибки: следующий поиск сможет повторить попытку.
+        pass
+    finally:
+        with _sold_pool_lock:
+            _sold_pool_pending.discard(key)
+
+
+def sold_pool(client, mode, query, wait=True):
+    """Кэш проданных лотов. Для выдачи запускает холодную загрузку в фоне."""
     key = ("sold", mode, query)
     hit = _cache.get(key)
     if hit is not None:
         return hit
-    items, _ = client.search(query, status="sold", sort="new", page_size=60)
-    pool = analysis.prepare_pool(items)
-    _cache.set(key, pool, 6 * 3600)
-    return pool
+    if not wait:
+        with _sold_pool_lock:
+            if key not in _sold_pool_pending:
+                _sold_pool_pending.add(key)
+                _sold_pool_executor.submit(_load_sold_pool, client, key, query)
+        return []
+    _load_sold_pool(client, key, query)
+    return _cache.get(key) or []
 
 
 _analyze = functools.lru_cache(maxsize=8192)(knowledge.analyze)
@@ -225,10 +245,9 @@ def search(cfg, body):
     pool, note = [], ""
     pq = q or (build_queries(q, f)[0] if any(f[k] for k in KB_FILTERS) else "")
     if pq and f["status"] == "on_sale":
-        try:
-            pool = sold_pool(client, cfg["mode"], pq)
-        except mercari.MercariError as e:
-            note = "Рыночная цена не рассчитана: " + str(e)
+        # Не блокируем первую отрисовку выдачи дополнительным запросом за проданными лотами.
+        # При следующем запросе/обновлении аналитика уже возьмётся из шестичасового кэша.
+        pool = sold_pool(client, cfg["mode"], pq, wait=False)
     if errors and items:
         note = note or ("Часть запросов не загрузилась: " + errors[0])
     return {"items": [decorate(i, pool, cfg, rate) for i in items], "next": nxt, "note": note}
